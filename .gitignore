@@ -9,3 +9,6 @@ node_modules/
 patch_*.py
 
 .vercel
+
+# trip GPS tracks: kept in the workflow's Actions cache, not in git (over 100 MB by Nov 2026)
+track_cache.json
