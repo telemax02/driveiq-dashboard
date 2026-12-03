@@ -12,6 +12,13 @@ Keyed by plate+id (NOT id alone): Flespi calc interval ids are unique per device
 but collide across devices, so id alone would let one vehicle overwrite another.
 Incremental: trips already cached (by composite key) are skipped.
 
+Kept to the scoring window: score_v2.py lists only the last WINDOW_DAYS (30) of trips, and
+any cached trip that is no longer listed is dropped (prune). Kept forever, the cache grew past
+GitHub's 100 MB file limit (111.6 MB on 26 Nov 2026) and every pipeline run failed to push.
+Nothing is lost: supabase_sync.py has already upserted each track into the trip_tracks table,
+which the dashboard reads, and it never deletes there. The cache is no longer committed; the
+workflow keeps it in its own Actions cache between runs.
+
 Run standalone:  python trip_tracks.py
 """
 import urllib.request, urllib.parse, json, os, math
@@ -134,6 +141,21 @@ def extract(msgs):
     return track, events
 
 
+def prune(cache, listed):
+    """Drop cached trips that this run's scores no longer list (older than the scoring
+    window). `listed` maps company slug -> set of "plate|trip_id" keys in this run.
+    Only companies with at least one trip this run are pruned, so a company whose
+    scores failed to load (or that drove nothing in the window) keeps what it has.
+    Entries from before the cache was tagged by company count as Telemax's."""
+    active = {slug for slug, keys in listed.items() if keys}
+    keep = set().union(*listed.values()) if listed else set()
+    gone = [k for k, v in cache.items()
+            if (v.get('company') or 'telemax') in active and k not in keep]
+    for k in gone:
+        del cache[k]
+    return len(gone)
+
+
 def build(scores_path=None, cache_path=CACHE):
     """Pull GPS paths + event locations for EVERY company in scores_all.json.
     Falls back to the legacy single-fleet scores_only.json when that's absent."""
@@ -145,7 +167,12 @@ def build(scores_path=None, cache_path=CACHE):
     cache = json.load(open(cache_path)) if os.path.exists(cache_path) else {}
 
     todo = []
+    listed = {}   # company slug -> every trip key this run's scores list (the scoring window)
     for slug, d in companies.items():
+        listed[slug] = keys = set()
+        for v in d.get('vehicles', []):
+            for t in v.get('trips', []):
+                keys.add(f"{v['plate']}|{t['id']}")
         # plate -> device id comes from the company's own roster (score_v2 emits
         # it); the hard-coded Telemax map is only a fallback.
         p2d = {p: int(i) for p, i in (d.get('devices') or {}).items()} or PLATE_TO_DEV
@@ -161,6 +188,8 @@ def build(scores_path=None, cache_path=CACHE):
                 if t.get('begin_ts') and t.get('end_ts'):
                     todo.append((key, tid, dev, v['plate'], slug, t['begin_ts'], t['end_ts']))
 
+    dropped = prune(cache, listed)
+    print(f'trip_tracks: {dropped} trips outside the scoring window dropped from the cache')
     print(f'trip_tracks: {len(todo)} new trips to process ({len(cache)} cached)')
     for _n, (key, tid, dev, plate, slug, begin, end) in enumerate(todo, 1):
         try:

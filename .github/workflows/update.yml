@@ -40,10 +40,37 @@ jobs:
           SUPABASE_KEY: ${{ secrets.SUPABASE_KEY }}
         run: python build_html.py
 
+      # track_cache.json is no longer committed: at 111.6 MB it passed GitHub's 100 MB file limit
+      # and every push failed (26 Nov 2026). It lives in the Actions cache between runs instead,
+      # trimmed to the scoring window by trip_tracks.py. The dashboard reads tracks from Supabase.
+      - name: Restore the track cache
+        id: tracks
+        uses: actions/cache/restore@v4
+        with:
+          path: track_cache.json
+          key: track-cache-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: track-cache-
+
+      # No cache yet (the first run, or one evicted after 7 days unused): start from the last
+      # committed copy rather than fetching every trip in the window from flespi again.
+      - name: Seed the track cache from its last committed copy
+        if: steps.tracks.outputs.cache-matched-key == ''
+        run: |
+          curl -fsSL -o track_cache.json \
+            "https://raw.githubusercontent.com/${{ github.repository }}/c9b1bbfd9a15fa21fcad9a237e1981d6de514eab/track_cache.json" \
+            || { rm -f track_cache.json; echo "No seed: tracks in the window are fetched from flespi"; }
+
       - name: Extract trip GPS tracks + event locations
         env:
           FLESPI_TOKEN: ${{ secrets.FLESPI_TOKEN }}
         run: python trip_tracks.py
+
+      - name: Save the track cache
+        if: always() && hashFiles('track_cache.json') != ''
+        uses: actions/cache/save@v4
+        with:
+          path: track_cache.json
+          key: track-cache-${{ github.run_id }}-${{ github.run_attempt }}
 
       - name: Build fleet insight (weekly-cached)
         env:
@@ -61,7 +88,7 @@ jobs:
         run: |
           git config user.name  "github-actions[bot]"
           git config user.email "github-actions[bot]@users.noreply.github.com"
-          git add docs/index.html geo_cache.json track_cache.json fleet_insight_cache.json
+          git add docs/index.html geo_cache.json fleet_insight_cache.json
           git diff --staged --quiet && echo "No changes" || (git commit -m "chore: auto-update dashboard [skip ci]" && git push)
 
       - name: Deploy to Vercel
