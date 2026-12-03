@@ -2,8 +2,17 @@ name: DriveIQ Pipeline
 
 on:
   schedule:
-    - cron: '0 */4 * * *'   # every 4 hours
+    # Every 4 hours, at 23 minutes past (UTC). GitHub starts scheduled runs late, or drops them, when
+    # it is busy, and it is busiest at the top of the hour: on '0 */4' runs came 10 to 22 hours apart
+    # in Nov 2026, not 4.
+    - cron: '23 */4 * * *'
   workflow_dispatch:        # also allow manual trigger from GitHub UI
+
+# One run at a time. A run that starts while another is going waits for it to finish (GitHub keeps
+# one waiting run; a newer one takes its place), so two runs never push or deploy over each other.
+concurrency:
+  group: driveiq-pipeline
+  cancel-in-progress: false
 
 jobs:
   update:
@@ -12,8 +21,12 @@ jobs:
       contents: write       # needed to push docs/index.html back
 
     steps:
+      # The branch as it is now, not as it was when the run was queued: a run that waited for another
+      # starts from the commit that run pushed.
       - name: Checkout
         uses: actions/checkout@v4
+        with:
+          ref: ${{ github.ref }}
 
       - name: Set up Python
         uses: actions/setup-python@v5
@@ -89,7 +102,12 @@ jobs:
           git config user.name  "github-actions[bot]"
           git config user.email "github-actions[bot]@users.noreply.github.com"
           git add docs/index.html geo_cache.json fleet_insight_cache.json
-          git diff --staged --quiet && echo "No changes" || (git commit -m "chore: auto-update dashboard [skip ci]" && git push)
+          git diff --staged --quiet && { echo "No changes"; exit 0; }
+          git commit -m "chore: auto-update dashboard [skip ci]"
+          # Someone may have pushed during the run (a merged pull request): put this run's commit on top
+          # of theirs. Where both changed the same generated file, this run's fresh output wins.
+          git pull --rebase -X theirs origin "$GITHUB_REF_NAME"
+          git push origin "HEAD:$GITHUB_REF_NAME"
 
       - name: Deploy to Vercel
         env:
